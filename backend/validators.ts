@@ -78,13 +78,26 @@ export const isTransactionQSValidator = [
   query("amountMin").optional({ checkFalsy: true }).isNumeric().trim(),
 ];
 
+// The API's amounts are whole units, scaled to cents by createTransaction
+// (backend/database.ts), so a fraction would be stored silently rounded down.
+// allow_leading_zeroes keeps the check on the digits rather than on parseInt's
+// reading of them: isInt tests the string against its own min, so "007" would
+// otherwise pass as 7 while the value reaching the database is the string "007".
+// The description bounds match the create form: a note is required, and 280 is
+// the longest the form accepts.
+const TRANSACTION_DESCRIPTION_MAX_LENGTH = 280;
+
 export const isTransactionPayloadValidator = [
   body("transactionType").isIn(["payment", "request"]).trim(),
   body("privacyLevel").optional().isIn(DefaultPrivacyLevelValues).trim(),
   body("source").optional().isString().trim(),
   body("receiverId").isString().trim(),
-  body("description").isString().trim(),
-  body("amount").isNumeric().trim().toInt(),
+  body("description")
+    .isString()
+    .trim()
+    .custom((value: string) => value.trim().length >= 1)
+    .isLength({ max: TRANSACTION_DESCRIPTION_MAX_LENGTH }),
+  body("amount").trim().isInt({ min: 1, allow_leading_zeroes: false }),
 ];
 
 export const isTransactionPatchValidator = [body("requestStatus").isIn(RequestStatusValues)];

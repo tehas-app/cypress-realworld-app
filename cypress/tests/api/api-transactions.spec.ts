@@ -1,5 +1,5 @@
 import { faker } from "@faker-js/faker";
-import { isEqual } from "lodash/fp";
+import { isEqual, omit } from "lodash/fp";
 import { User, NotificationType, Transaction, BankAccount } from "../../../src/models";
 
 type TestTransactionsCtx = {
@@ -17,6 +17,8 @@ type TestTransactionsCtx = {
 };
 
 const getFakeAmount = () => parseInt(faker.finance.amount(), 10);
+// the create form's note limit, which POST /transactions now enforces too
+const maxDescriptionLength = 280;
 const apiTransactions = `${Cypress.expose("apiUrl")}/transactions`;
 
 // The export's columns and filters are what these cases pin down, so the body is
@@ -359,6 +361,163 @@ describe("Transactions API", function () {
         expect(response.body.transaction.status).to.eq("pending");
         expect(response.body.transaction.requestStatus).to.eq("pending");
       });
+    });
+
+    // the amount the refused cases send unless they override it: the smallest one
+    // the API takes, so an accepted case costs the sender one cent
+    const minimumAmount = 1;
+
+    const paymentBody = (overrides: { [key: string]: unknown }) => ({
+      transactionType: "payment",
+      source: ctx.bankAccountId,
+      receiverId: ctx.receiver!.id,
+      description: `Payment: ${ctx.authenticatedUser!.id} to ${ctx.receiver!.id}`,
+      amount: minimumAmount,
+      privacyLevel: "public",
+      ...overrides,
+    });
+
+    const postBody = (body: { [key: string]: unknown }) =>
+      cy.request({
+        method: "POST",
+        url: `${apiTransactions}`,
+        failOnStatusCode: false,
+        body,
+      });
+
+    const postPayment = (overrides: { [key: string]: unknown }) => postBody(paymentBody(overrides));
+
+    // the keys a body carried when it was sent, recorded before express-validator
+    // trims req.body in place and fills an omitted field with "". A plain key on
+    // the body would ride to the API in the request, so it is carried on a symbol
+    // instead: express-validator reads req.body's string keys and JSON drops
+    // symbols, so the field never leaves the browser.
+    const SentFields = Symbol("sentFields");
+
+    // the body the refused cases send, frozen before the request goes out:
+    // validateMiddleware runs express-validator's trim over req.body in place, so
+    // the only copy that still shows a field as absent is this one. It is a
+    // separate object, which is also what keeps the sanitizer from reaching the
+    // recorded keys.
+    const refusedBody = (body: { [key: string]: unknown }) => {
+      const sent = [...Object.keys(body)];
+      return Object.assign({ ...body }, { [SentFields]: sent });
+    };
+
+    // a field the validator also rejects when it is absent, so a case that sends
+    // no amount at all cannot reuse postPayment's default
+    const withoutField = (body: { [key: string]: unknown }, field: string) =>
+      refusedBody(omit([field], body));
+
+    // a payment priced like the two accepted cases above, so the accepted cases
+    // here prove a fake amount still passes, not just the minimum
+    const fakeAmount = getFakeAmount();
+
+    // each refused case changes one field of paymentBody, so the only 422 it can
+    // get is the one it sent. A field the body carries answers with exactly one
+    // error. A field the body omits answers with two: express-validator reports
+    // the absent field, and again the "" its trim sanitizer puts in req.body for
+    // the length check to find. So the count is pinned only where the field was
+    // sent; the missing-field cases pin the status, the param, and that this field
+    // is the one the body left out.
+    const expectRefused = (body: { [key: string]: unknown }, param: string) => {
+      const sent: string[] = body[SentFields];
+      return postBody(body).then((response) => {
+        expect(response.status).to.eq(422);
+        expect(response.body.errors[0].param).to.eq(param);
+        expect(sent).to.be.an("array");
+        if (sent.includes(param)) {
+          expect(response.body.errors.length).to.eq(1);
+        } else {
+          expect(sent).to.not.include(param);
+        }
+      });
+    };
+
+    const expectRefusedPayment = (overrides: { [key: string]: unknown }, param: string) =>
+      expectRefused(paymentBody(overrides), param);
+
+    it("accepts the boundary amount of 1", function () {
+      postPayment({ amount: minimumAmount }).then((response) => {
+        expect(response.status).to.eq(200);
+        expect(response.body.transaction.amount).to.eq(minimumAmount * 100);
+      });
+    });
+
+    it("creates a payment whose amount arrives as a numeric string", function () {
+      // the create form posts the amount as a string, which the validator trims
+      postPayment({ amount: `${fakeAmount}` }).then((response) => {
+        expect(response.status).to.eq(200);
+        expect(response.body.transaction.amount).to.eq(fakeAmount * 100);
+      });
+    });
+
+    it("creates a payment whose amount is padded with whitespace", function () {
+      postPayment({ amount: `  ${fakeAmount}  ` }).then((response) => {
+        expect(response.status).to.eq(200);
+        expect(response.body.transaction.amount).to.eq(fakeAmount * 100);
+      });
+    });
+
+    it("accepts a description of exactly 280 characters", function () {
+      postPayment({ description: "x".repeat(maxDescriptionLength) }).then((response) => {
+        expect(response.status).to.eq(200);
+        expect(response.body.transaction.description).to.have.length(maxDescriptionLength);
+      });
+    });
+
+    it("trims a description before measuring it against 280 characters", function () {
+      // the padding is trimmed away, leaving exactly the longest note allowed
+      postPayment({ description: `  ${"x".repeat(maxDescriptionLength)}  ` }).then((response) => {
+        expect(response.status).to.eq(200);
+        expect(response.body.transaction.description).to.have.length(maxDescriptionLength);
+      });
+    });
+
+    it("refuses an amount of 0", function () {
+      expectRefusedPayment({ amount: 0 }, "amount");
+    });
+
+    it("refuses a negative amount", function () {
+      expectRefusedPayment({ amount: -500 }, "amount");
+    });
+
+    it("refuses a fractional amount", function () {
+      expectRefusedPayment({ amount: 10.5 }, "amount");
+    });
+
+    it("refuses an amount that is not a number", function () {
+      expectRefusedPayment({ amount: "10.5.5" }, "amount");
+    });
+
+    it("refuses an empty amount", function () {
+      expectRefusedPayment({ amount: "" }, "amount");
+    });
+
+    it("refuses an amount with leading zeroes", function () {
+      // isInt measures the string it is given, so "007" is 7, not the 007 the
+      // database would store
+      expectRefusedPayment({ amount: "007" }, "amount");
+    });
+
+    it("refuses a missing amount", function () {
+      expectRefused(withoutField(paymentBody({}), "amount"), "amount");
+    });
+
+    it("refuses an empty description", function () {
+      expectRefusedPayment({ description: "" }, "description");
+    });
+
+    it("refuses a description of whitespace only", function () {
+      expectRefusedPayment({ description: "   \t  " }, "description");
+    });
+
+    it("refuses a description over 280 characters", function () {
+      expectRefusedPayment({ description: "x".repeat(maxDescriptionLength + 1) }, "description");
+    });
+
+    it("refuses a missing description", function () {
+      expectRefused(withoutField(paymentBody({}), "description"), "description");
     });
   });
 
